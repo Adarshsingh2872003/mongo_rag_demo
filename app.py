@@ -229,6 +229,7 @@ with st.sidebar:
 
     with st.expander("RAG & model settings", expanded=False):
         top_k = st.slider("Retrieved chunks (top_k)", 1, 10, config.TOP_K)
+        show_sources = st.checkbox("Show resume sources in chat", value=False)
 
         if st.button("Re-ingest default resume", use_container_width=True):
             try:
@@ -282,7 +283,8 @@ else:
     for msg in st.session_state.messages:
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"])
-            _render_sources(msg.get("sources", []))
+            if show_sources:
+                _render_sources(msg.get("sources", []))
 
 question = st.chat_input(f"Ask anything about {config.CANDIDATE_NAME}...")
 pending_question = st.session_state.pop("pending_question", None)
@@ -326,7 +328,8 @@ if question:
                 sources = []
                 st.markdown(reply)
 
-        _render_sources(sources)
+        if show_sources:
+            _render_sources(sources)
 
     st.session_state.messages.append({
         "role": "assistant",

@@ -5,3 +5,8 @@ backgroundColor = "#131316"
 secondaryBackgroundColor = "#1b1b20"
 textColor = "#ececf1"
 font = "sans serif"
+
+[server]
+headless = true
+enableCORS = false
+enableWebsocketCompression = false

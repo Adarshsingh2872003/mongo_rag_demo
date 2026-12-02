@@ -2,8 +2,6 @@
 from functools import lru_cache
 import re
 
-from sentence_transformers import SentenceTransformer
-
 import config
 
 # Map normalized resume headings to canonical section labels.
@@ -57,14 +55,27 @@ _PRIVATE_USE_RE = re.compile(r"[\uE000-\uF8FF]")
 
 
 @lru_cache(maxsize=1)
-def _get_model() -> SentenceTransformer:
-    # Downloaded once on first use, then cached on disk by Hugging Face.
-    return SentenceTransformer(config.EMBEDDING_MODEL)
+def _get_model():
+    """Load lightweight ONNX FastEmbed model (with sentence-transformers fallback if installed)."""
+    try:
+        from fastembed import TextEmbedding
+
+        return ("fastembed", TextEmbedding(model_name=config.EMBEDDING_MODEL))
+    except ImportError:
+        from sentence_transformers import SentenceTransformer
+
+        return ("sentence_transformers", SentenceTransformer(config.EMBEDDING_MODEL))
 
 
 def embed_texts(texts: list[str]) -> list[list[float]]:
     """Embed many texts at once (used during ingestion)."""
-    vectors = _get_model().encode(texts, normalize_embeddings=True, show_progress_bar=False)
+    if not texts:
+        return []
+    backend, model = _get_model()
+    if backend == "fastembed":
+        vectors = list(model.embed(texts))
+        return [vec.tolist() if hasattr(vec, "tolist") else list(vec) for vec in vectors]
+    vectors = model.encode(texts, normalize_embeddings=True, show_progress_bar=False)
     return vectors.tolist()
 
 

@@ -1,31 +1,123 @@
-"""RAG pipeline: ingest -> retrieve -> generate."""
+"""RAG pipeline: PDF/text extraction -> section-aware chunking -> hybrid retrieval -> Groq generation."""
+from dataclasses import dataclass
 import os
 import re
-from dataclasses import dataclass
 
 from groq import Groq
+from pymongo.errors import PyMongoError
+from pypdf import PdfReader
 
 import config
 import database
-from embeddings import chunk_text, embed_query, embed_texts
-from pypdf import PdfReader
+from embeddings import chunk_resume_sections, embed_texts
 
 SYSTEM_PROMPT = (
-    "You are a resume AI assistant answering questions using ONLY the provided resume context. "
-    "Identify skills, experience, projects, education, certifications, and career details accurately. "
-    "If the resume does not contain the answer, say that it is not mentioned in the resume. "
-    "For education questions, include the institution, qualification, dates, and grades exactly as shown when available. "
-    "Do not say education details are missing if they appear in the provided context. "
-    "Be concise and cite the resume chunk numbers you relied on, like [1] or [2]."
+    f"You are {config.CANDIDATE_NAME}'s personal AI assistant—clear, warm, articulate, and helpful, "
+    "like ChatGPT or Claude.\n"
+    "Anyone visiting (a recruiter, interviewer, peer, or Adarsh himself) may ask questions in "
+    "first-person ('you', 'your', 'me', 'my') or third-person ('Adarsh', 'he', 'his', 'the candidate'). "
+    f"Always understand these questions as asking about {config.CANDIDATE_NAME} based on the provided resume context.\n\n"
+    "Guidelines:\n"
+    "1. Ground every factual claim ONLY in the provided resume context and conversation history. "
+    "Never invent companies, dates, degrees, grades, projects, skills, or URLs.\n"
+    "2. Write naturally and conversationally, just like ChatGPT or Claude: start with a clear, direct "
+    "opening sentence, organize details cleanly with short paragraphs or well-formatted bullet points, "
+    "and highlight key titles, institutions, dates, technologies, and grades/CGPA in bold.\n"
+    "3. Do NOT clutter sentences with bracketed citation tags like [1] or [2] (the interface displays "
+    "source references separately below your reply).\n"
+    "4. When asked about education, skills, internships, or projects, provide all relevant details "
+    "present in the context cleanly (institutions, degrees, dates, CGPA/scores, tech stacks, impact).\n"
+    "5. If the resume context genuinely does not contain the answer, politely say so and suggest "
+    "what you can answer from the resume (background, technical skills, internships, projects, education, contact links)."
 )
 
-EDUCATION_QUERY_TERMS = {
-    "education", "educations", "degree", "degrees", "qualification", "qualifications",
-    "academic", "academics", "university", "college", "school", "schools", "study",
+_STOPWORDS = {
+    "a", "an", "and", "are", "as", "at", "be", "by", "can", "could", "did", "do", "does",
+    "for", "from", "give", "has", "have", "he", "her", "his", "how", "i", "in", "is", "it",
+    "me", "my", "of", "on", "or", "our", "tell", "that", "the", "their", "them", "they",
+    "this", "to", "us", "was", "what", "when", "where", "which", "who", "why", "with",
+    "would", "you", "your", "yourself", "about", "describe", "explain", "list", "show",
 }
-EDUCATION_TEXT_PATTERN = re.compile(
-    r"\b(education|bachelor|b\.?tech|engineering|university|college|"
-    r"senior secondary|class xii|cgpa|graduation)\b",
+
+_FOLLOWUP_PRONOUNS = {
+    "it", "its", "that", "this", "those", "these", "there", "they", "them",
+    "more", "else", "details", "elaborate", "explain",
+}
+
+_SECTION_INTENT_KEYWORDS: dict[str, set[str]] = {
+    "Profile & Contact": {
+        "name", "who", "location", "city", "noida", "phone", "mobile", "number",
+        "contact", "email", "linkedin", "github", "leetcode", "profile", "reach",
+    },
+    "Contact & Links": {
+        "contact", "email", "mail", "linkedin", "github", "leetcode", "link",
+        "links", "url", "demo", "portfolio", "reach", "connect",
+    },
+    "Professional Summary": {
+        "summary", "overview", "about", "background", "yourself", "himself",
+        "introduce", "introduction", "bio", "who", "seeking", "role", "roles",
+    },
+    "Technical Skills": {
+        "skill", "skills", "tech", "stack", "technology", "technologies",
+        "language", "languages", "framework", "frameworks", "tool", "tools",
+        "database", "databases", "frontend", "backend", "mern", "ai", "rag",
+        "langchain", "gemini", "chromadb", "mongodb", "react", "node", "express",
+    },
+    "Experience": {
+        "experience", "experiences", "internship", "internships", "intern",
+        "work", "worked", "working", "company", "companies", "job", "jobs",
+        "career", "rootvestors", "edunanta", "zenexim", "dijkstra",
+    },
+    "Projects": {
+        "project", "projects", "built", "build", "made", "created", "developed",
+        "shopverse", "ecommerce", "chatbot", "assistant", "portfolio", "demo",
+    },
+    "Education": {
+        "education", "educations", "educational", "degree", "degrees", "qualification",
+        "qualifications", "academic", "academics", "university", "college", "institute",
+        "school", "schools", "schooling", "study", "studied", "studying", "cgpa", "gpa",
+        "btech", "b.tech", "bachelor", "masters", "mca", "bca", "graduation", "graduated",
+        "graduate", "senior", "secondary", "intermediate", "matriculation", "xii", "12th",
+        "10th", "prayagraj", "percentage", "grade", "grades", "marks", "score", "coursework",
+    },
+}
+
+# Fallback content patterns so relevant chunks are boosted even if section headers were missed.
+_SECTION_CONTENT_PATTERNS: dict[str, re.Pattern[str]] = {
+    "Education": re.compile(
+        r"\b(education|bachelor|b\.?tech|m\.?tech|b\.?c\.?a|m\.?c\.?a|university|"
+        r"college|institute|senior\s+secondary|class\s*(?:xii|x)|cgpa|gpa|graduation|degree)\b",
+        re.IGNORECASE,
+    ),
+    "Experience": re.compile(
+        r"\b(internship|intern|experience|edunanta|rootvestors|zenexim|present)\b",
+        re.IGNORECASE,
+    ),
+    "Projects": re.compile(
+        r"\b(projects?|shopverse|chatbot|live\s+demo)\b",
+        re.IGNORECASE,
+    ),
+    "Technical Skills": re.compile(
+        r"\b(technical\s+skills|programming\s+languages|frontend|backend|databases|core\s+concepts)\b",
+        re.IGNORECASE,
+    ),
+    "Contact & Links": re.compile(
+        r"(mailto:|https?://|github|linkedin|leetcode|\+\d{2}\s*\d)",
+        re.IGNORECASE,
+    ),
+}
+
+_OVERVIEW_TERMS = {
+    "summarize", "summary", "overview", "background", "introduce", "introduction",
+    "resume", "cv", "yourself", "himself", "hire", "fit", "profile",
+}
+
+_GREETING_RE = re.compile(
+    r"^\s*(?:hi|hello|hey|hii+|good\s+(?:morning|afternoon|evening)|namaste)[!.,\s]*$",
+    re.IGNORECASE,
+)
+_THANKS_RE = re.compile(
+    r"^\s*(?:thanks|thank\s+you|thx|ty|appreciated)[!.,\s]*$",
     re.IGNORECASE,
 )
 
@@ -36,115 +128,286 @@ class RAGResult:
     sources: list[dict]
 
 
-# ---------------------------------------------------------------- ingestion
-def ingest_file(path: str = config.DEFAULT_DATA_FILE) -> int:
-    """Read a text or PDF file, chunk it, embed the chunks, and store them in MongoDB."""
-    if os.path.splitext(path)[1].lower() == ".pdf":
-        text = "\n".join(
-            (page.extract_text() or "").strip()
-            for page in PdfReader(path).pages
-        )
-    else:
-        with open(path, "r", encoding="utf-8") as f:
-            text = f.read()
+def _resolve_pdf_obj(obj):
+    return obj.get_object() if hasattr(obj, "get_object") else obj
 
-    chunks = chunk_text(text)
-    if not chunks:
+
+def extract_document_text(path: str) -> str:
+    """Extract text (and PDF link annotations) from a .pdf or text/markdown file."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext != ".pdf":
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read()
+
+    reader = PdfReader(path)
+    page_texts: list[str] = []
+    uris: list[str] = []
+    seen_uris: set[str] = set()
+
+    for page in reader.pages:
+        extracted = (page.extract_text() or "").strip()
+        if extracted:
+            page_texts.append(extracted)
+
+        annots = page.get("/Annots") or []
+        for annot in annots:
+            annot_obj = _resolve_pdf_obj(annot)
+            if not hasattr(annot_obj, "get"):
+                continue
+            action = _resolve_pdf_obj(annot_obj.get("/A"))
+            if not action or not hasattr(action, "get"):
+                continue
+            uri = action.get("/URI")
+            if uri:
+                uri_str = str(uri).strip()
+                if uri_str and uri_str not in seen_uris:
+                    seen_uris.add(uri_str)
+                    uris.append(uri_str)
+
+    full_text = "\n".join(page_texts)
+    if uris:
+        links_block = "\n".join(f"- {uri}" for uri in uris)
+        full_text = f"{full_text}\n\nContact & Links\n{links_block}"
+    return full_text
+
+
+# ---------------------------------------------------------------- ingestion
+def ingest_file(path: str = config.DEFAULT_DATA_FILE, replace_all: bool = False) -> int:
+    """Read a resume/document, chunk by section, embed, and store in MongoDB."""
+    text = extract_document_text(path)
+    chunk_items = chunk_resume_sections(text)
+    if not chunk_items:
         return 0
 
-    vectors = embed_texts(chunks)
+    vectors = embed_texts([item["text"] for item in chunk_items])
     source = os.path.basename(path)
     docs = [
-        {"text": chunk, "embedding": vec, "source": source, "chunk_index": i}
-        for i, (chunk, vec) in enumerate(zip(chunks, vectors))
+        {
+            "text": item["text"],
+            "section": item["section"],
+            "embedding": vec,
+            "source": source,
+            "chunk_index": i,
+        }
+        for i, (item, vec) in enumerate(zip(chunk_items, vectors))
     ]
 
     collection = database.get_collection()
+    if replace_all:
+        database.clear_collection(collection)
     inserted = database.replace_source_documents(collection, source, docs)
-    database.ensure_vector_index(collection)  # no-op if it already exists
+    database.ensure_vector_index(collection)
     return inserted
 
 
-# ---------------------------------------------------------------- retrieval
-def retrieve(question: str, top_k: int = config.TOP_K) -> list[dict]:
+def ensure_default_ingested() -> int:
+    """Auto-ingest the bundled default resume if the knowledge base is empty."""
     collection = database.get_collection()
-    query_vector = embed_query(question)
-    words = set(re.findall(r"[a-z0-9]+", question.lower()))
-    if not words.intersection(EDUCATION_QUERY_TERMS):
-        return database.vector_search(collection, query_vector, top_k=top_k)
+    if database.count_documents(collection) > 0:
+        return 0
+    if not os.path.exists(config.DEFAULT_DATA_FILE):
+        return 0
+    return ingest_file(config.DEFAULT_DATA_FILE)
 
-    vector_results = database.vector_search(
-        collection,
-        query_vector,
-        top_k=max(top_k * 5, 20),
-    )
-    results_by_chunk = {
-        (chunk["source"], chunk["chunk_index"]): chunk
-        for chunk in vector_results
+
+# ---------------------------------------------------------------- retrieval
+def _tokenize(text: str) -> set[str]:
+    return set(re.findall(r"[a-z0-9]+", text.lower()))
+
+
+def _build_retrieval_queries(question: str, memory: list[dict] | None) -> list[str]:
+    tokens = _tokenize(question)
+    is_followup = len(tokens) <= 7 or bool(tokens.intersection(_FOLLOWUP_PRONOUNS))
+    if not (memory and is_followup):
+        return [question]
+
+    recent_user_turns = [
+        msg["content"].strip()
+        for msg in memory
+        if msg.get("role") == "user" and msg.get("content")
+    ]
+    if not recent_user_turns:
+        return [question]
+
+    contextual = f"{recent_user_turns[-1]} {question}"
+    return [question, contextual]
+
+
+def rank_chunks_hybrid(
+    question: str,
+    vector_candidates: list[dict],
+    all_chunks: list[dict],
+    top_k: int = config.TOP_K,
+) -> list[dict]:
+    """Combine vector similarity with keyword overlap, section intent, and content patterns."""
+    query_tokens = _tokenize(question)
+    meaningful_tokens = query_tokens - _STOPWORDS
+
+    matched_sections = {
+        section
+        for section, keywords in _SECTION_INTENT_KEYWORDS.items()
+        if query_tokens.intersection(keywords)
     }
-    for doc in collection.find(
-        {"text": {"$regex": EDUCATION_TEXT_PATTERN.pattern, "$options": "i"}},
-        {"_id": 0, "text": 1, "source": 1, "chunk_index": 1},
-    ):
-        results_by_chunk.setdefault(
-            (doc["source"], doc["chunk_index"]),
-            {**doc, "score": 0.0},
+
+    effective_k = max(top_k, 6) if query_tokens.intersection(_OVERVIEW_TERMS) else top_k
+
+    merged: dict[tuple[str, int], dict] = {}
+    for chunk in vector_candidates:
+        key = (chunk["source"], chunk["chunk_index"])
+        existing = merged.get(key)
+        if existing is None or chunk.get("score", 0.0) > existing.get("score", 0.0):
+            merged[key] = dict(chunk)
+
+    for chunk in all_chunks:
+        key = (chunk["source"], chunk["chunk_index"])
+        merged.setdefault(key, {**chunk, "score": 0.0})
+
+    scored: list[tuple[float, dict]] = []
+    for chunk in merged.values():
+        chunk_text = chunk.get("text", "")
+        vector_score = float(chunk.get("score", 0.0))
+        chunk_tokens = _tokenize(chunk_text)
+        section_name = chunk.get("section", "")
+
+        keyword_hits = len(meaningful_tokens.intersection(chunk_tokens)) if meaningful_tokens else 0
+        keyword_ratio = (keyword_hits / len(meaningful_tokens)) if meaningful_tokens else 0.0
+
+        section_boost = 0.35 if section_name in matched_sections else 0.0
+        content_boost = 0.0
+        for intent_section in matched_sections:
+            pattern = _SECTION_CONTENT_PATTERNS.get(intent_section)
+            if pattern and pattern.search(chunk_text):
+                content_boost = max(content_boost, 0.30)
+
+        overview_boost = (
+            0.20
+            if (query_tokens.intersection(_OVERVIEW_TERMS) and section_name in {"Profile & Contact", "Professional Summary"})
+            else 0.0
         )
 
-    def education_rank(chunk: dict) -> tuple[int, float]:
-        return len(EDUCATION_TEXT_PATTERN.findall(chunk["text"])), chunk["score"]
+        combined = vector_score + (0.25 * keyword_ratio) + max(section_boost, content_boost) + overview_boost
+        if combined == 0.0:
+            continue
 
-    return sorted(results_by_chunk.values(), key=education_rank, reverse=True)[:top_k]
+        display_chunk = dict(chunk)
+        if vector_score == 0.0:
+            display_chunk["score"] = round(min(0.99, combined), 4)
+        scored.append((combined, display_chunk))
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return [chunk for _, chunk in scored[:effective_k]]
+
+
+def retrieve(
+    question: str,
+    top_k: int = config.TOP_K,
+    memory: list[dict] | None = None,
+) -> list[dict]:
+    """Retrieve the most relevant resume chunks using Atlas Vector Search + hybrid ranking."""
+    collection = database.get_collection()
+    queries = _build_retrieval_queries(question, memory)
+    vectors = embed_texts(queries)
+
+    vector_candidates: list[dict] = []
+    candidate_k = max(top_k * 3, 15)
+    try:
+        for vec in vectors:
+            vector_candidates.extend(database.vector_search(collection, vec, top_k=candidate_k))
+    except PyMongoError:
+        vector_candidates = []
+
+    all_chunks = database.fetch_all_chunks(collection)
+    return rank_chunks_hybrid(
+        question=" ".join(queries),
+        vector_candidates=vector_candidates,
+        all_chunks=all_chunks,
+        top_k=top_k,
+    )
+
+
+# --------------------------------------------------------------- conversational helpers
+def check_small_talk(question: str) -> str | None:
+    """Return a natural ChatGPT/Claude-style reply for pure greetings or thanks."""
+    if _GREETING_RE.match(question):
+        return (
+            f"Hi! I'm **{config.CANDIDATE_NAME}'s AI Assistant**.\n\n"
+            "You can ask me anything about Adarsh's background—such as his **education**, "
+            "**technical skills**, **internships**, **projects**, or **contact links**. "
+            "What would you like to know?"
+        )
+    if _THANKS_RE.match(question):
+        return (
+            f"You're very welcome! Feel free to ask if you'd like to explore anything else about "
+            f"{config.CANDIDATE_NAME}'s experience, projects, or background."
+        )
+    return None
 
 
 # --------------------------------------------------------------- generation
 def _build_context(chunks: list[dict]) -> str:
-    return "\n\n".join(f"[{i}] (source: {c['source']})\n{c['text']}" for i, c in enumerate(chunks, 1))
+    parts = []
+    for i, chunk in enumerate(chunks, 1):
+        section = chunk.get("section")
+        header = f"[{i}] (source: {chunk['source']}" + (f" | section: {section}" if section else "") + ")"
+        parts.append(f"{header}\n{chunk['text']}")
+    return "\n\n".join(parts)
+
+
+def _prepare_messages(
+    question: str,
+    chunks: list[dict],
+    memory: list[dict] | None = None,
+) -> list[dict]:
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    for msg in (memory or [])[-8:]:
+        if msg.get("role") in {"user", "assistant"} and msg.get("content"):
+            messages.append({"role": msg["role"], "content": msg["content"]})
+    messages.append({
+        "role": "user",
+        "content": f"Resume Context:\n{_build_context(chunks)}\n\nQuestion: {question}",
+    })
+    return messages
 
 
 def generate_answer(question: str, chunks: list[dict], memory: list[dict] | None = None) -> str:
+    small_talk = check_small_talk(question)
+    if small_talk is not None:
+        return small_talk
     if not chunks:
-        return "I couldn't find any relevant documents. Try ingesting data first."
+        return (
+            f"I couldn't find details about that in {config.CANDIDATE_NAME}'s resume. "
+            "Try asking about his education, technical skills, internships, projects, or contact details."
+        )
 
     client = Groq(api_key=config.GROQ_API_KEY)
-    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
-    for msg in (memory or [])[-8:]:
-        if msg.get("role") in {"user", "assistant"} and msg.get("content"):
-            messages.append({"role": msg["role"], "content": msg["content"]})
-    messages.append({
-        "role": "user",
-        "content": f"Context:\n{_build_context(chunks)}\n\nQuestion: {question}",
-    })
     response = client.chat.completions.create(
         model=config.LLM_MODEL,
         max_tokens=config.MAX_TOKENS,
-        temperature=0.2,
-        messages=messages,
+        temperature=0.3,
+        messages=_prepare_messages(question, chunks, memory),
     )
-    return response.choices[0].message.content
+    return response.choices[0].message.content or ""
 
 
 def stream_answer(question: str, chunks: list[dict], memory: list[dict] | None = None):
+    small_talk = check_small_talk(question)
+    if small_talk is not None:
+        yield small_talk
+        return
     if not chunks:
-        yield "I couldn't find any relevant resume information."
+        yield (
+            f"I couldn't find details about that in {config.CANDIDATE_NAME}'s resume. "
+            "Try asking about his education, technical skills, internships, projects, or contact details."
+        )
         return
 
     client = Groq(api_key=config.GROQ_API_KEY)
-    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
-    for msg in (memory or [])[-8:]:
-        if msg.get("role") in {"user", "assistant"} and msg.get("content"):
-            messages.append({"role": msg["role"], "content": msg["content"]})
-    messages.append({
-        "role": "user",
-        "content": f"Context:\n{_build_context(chunks)}\n\nQuestion: {question}",
-    })
-
     response = client.chat.completions.create(
         model=config.LLM_MODEL,
         max_tokens=config.MAX_TOKENS,
-        temperature=0.2,
+        temperature=0.3,
         stream=True,
-        messages=messages,
+        messages=_prepare_messages(question, chunks, memory),
     )
     for event in response:
         if event.choices and event.choices[0].delta.content:
@@ -153,6 +416,10 @@ def stream_answer(question: str, chunks: list[dict], memory: list[dict] | None =
 
 def ask(question: str, top_k: int = config.TOP_K, memory: list[dict] | None = None) -> RAGResult:
     """Full RAG round trip."""
-    chunks = retrieve(question, top_k=top_k)
+    small_talk = check_small_talk(question)
+    if small_talk is not None:
+        return RAGResult(answer=small_talk, sources=[])
+
+    chunks = retrieve(question, top_k=top_k, memory=memory)
     answer = generate_answer(question, chunks, memory=memory)
     return RAGResult(answer=answer, sources=chunks)

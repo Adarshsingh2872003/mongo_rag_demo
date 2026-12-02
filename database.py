@@ -1,8 +1,10 @@
-"""MongoDB Atlas helpers: connection, vector index, inserts, and vector search."""
+"""MongoDB Atlas helpers: connection, vector index, inserts, hybrid fetch, and session chat history."""
+from datetime import datetime, timezone
 import time
 
 from pymongo import MongoClient
 from pymongo.collection import Collection
+from pymongo.errors import PyMongoError
 from pymongo.operations import SearchIndexModel
 
 import config
@@ -28,6 +30,17 @@ def get_collection() -> Collection:
 def ping() -> bool:
     get_client().admin.command("ping")
     return True
+
+
+def is_vector_index_ready(collection: Collection) -> bool:
+    """Return True if the configured Atlas Vector Search index exists and is queryable."""
+    try:
+        for idx in collection.list_search_indexes(config.VECTOR_INDEX_NAME):
+            if idx.get("queryable"):
+                return True
+    except PyMongoError:
+        return False
+    return False
 
 
 def ensure_vector_index(collection: Collection, wait: bool = True, timeout: int = 120) -> None:
@@ -89,9 +102,32 @@ def vector_search(collection: Collection, query_vector: list[float], top_k: int 
                 "text": 1,
                 "source": 1,
                 "chunk_index": 1,
+                "section": 1,
                 "score": {"$meta": "vectorSearchScore"},
             }
         },
+    ]
+    return list(collection.aggregate(pipeline))
+
+
+def fetch_all_chunks(collection: Collection, limit: int = 200) -> list[dict]:
+    """Fetch stored chunks (without embeddings) for hybrid keyword/section scoring or fallback."""
+    return list(
+        collection.find(
+            {},
+            {"_id": 0, "text": 1, "source": 1, "chunk_index": 1, "section": 1},
+        )
+        .sort([("source", 1), ("chunk_index", 1)])
+        .limit(limit)
+    )
+
+
+def list_sources(collection: Collection) -> list[dict]:
+    """Return ingested source filenames and their chunk counts."""
+    pipeline = [
+        {"$group": {"_id": "$source", "chunks": {"$sum": 1}}},
+        {"$project": {"_id": 0, "source": "$_id", "chunks": 1}},
+        {"$sort": {"source": 1}},
     ]
     return list(collection.aggregate(pipeline))
 
@@ -105,21 +141,40 @@ def clear_collection(collection: Collection) -> None:
 
 
 def get_chat_collection() -> Collection:
-    return get_client()[config.DB_NAME]["chat_history"]
+    return get_client()[config.DB_NAME][config.CHAT_COLLECTION_NAME]
 
 
-def save_chat_message(collection: Collection, role: str, content: str, sources: list[dict] | None = None) -> None:
-    collection.insert_one({
+def save_chat_message(
+    collection: Collection,
+    role: str,
+    content: str,
+    sources: list[dict] | None = None,
+    session_id: str | None = None,
+) -> None:
+    doc: dict = {
         "role": role,
         "content": content,
         "sources": sources or [],
-    })
+        "created_at": datetime.now(timezone.utc),
+    }
+    if session_id is not None:
+        doc["session_id"] = session_id
+    collection.insert_one(doc)
 
 
-def load_chat_messages(collection: Collection, limit: int = 100) -> list[dict]:
-    messages = list(collection.find({}, {"_id": 0, "role": 1, "content": 1, "sources": 1}).sort("_id", 1).limit(limit))
-    return messages
+def load_chat_messages(
+    collection: Collection,
+    limit: int = 100,
+    session_id: str | None = None,
+) -> list[dict]:
+    query = {"session_id": session_id} if session_id is not None else {}
+    return list(
+        collection.find(query, {"_id": 0, "role": 1, "content": 1, "sources": 1})
+        .sort("_id", 1)
+        .limit(limit)
+    )
 
 
-def clear_chat_history(collection: Collection) -> None:
-    collection.delete_many({})
+def clear_chat_history(collection: Collection, session_id: str | None = None) -> None:
+    query = {"session_id": session_id} if session_id is not None else {}
+    collection.delete_many(query)

@@ -167,11 +167,11 @@ chat_collection = database.get_chat_collection()
 if "session_id" not in st.session_state:
     st.session_state.session_id = uuid.uuid4().hex
 
-# Auto-ingest default resume if DB is empty or still holds legacy chunks without section metadata.
+# Auto-ingest default resume if DB is empty or holds legacy chunks without rich metadata.
 if config.AUTO_INGEST_DEFAULT and not st.session_state.get("auto_ingest_attempted") and os.path.exists(config.DEFAULT_DATA_FILE):
     total_docs = database.count_documents(collection)
-    has_section_metadata = collection.count_documents({"section": {"$exists": True}}) > 0
-    if total_docs == 0 or not has_section_metadata:
+    has_rich_metadata = collection.count_documents({"metadata": {"$exists": True}}) > 0
+    if total_docs == 0 or not has_rich_metadata:
         st.session_state.auto_ingest_attempted = True
         try:
             with st.spinner(f"Preparing {config.CANDIDATE_NAME}'s resume knowledge base..."):
@@ -223,11 +223,20 @@ with st.sidebar:
     sources_info = database.list_sources(collection)
     if sources_info:
         for src in sources_info:
-            st.caption(f"📄 `{src['source']}` · {src['chunks']} chunks")
+            sections_count = len([s for s in (src.get("sections") or []) if s])
+            section_note = f" · {sections_count} sections" if sections_count else ""
+            st.caption(f"📄 `{src['source']}` · {src['chunks']} chunks{section_note}")
     else:
         st.caption("No resume indexed yet.")
 
     with st.expander("RAG & model settings", expanded=False):
+        source_options = ["All"] + [src["source"] for src in sources_info]
+        selected_source = st.selectbox("Filter by document", source_options)
+        available_sections = database.list_sections(
+            collection,
+            source=None if selected_source == "All" else selected_source,
+        )
+        selected_section = st.selectbox("Filter by section", ["All"] + available_sections)
         top_k = st.slider("Retrieved chunks (top_k)", 1, 10, config.TOP_K)
         show_sources = st.checkbox("Show resume sources in chat", value=False)
 
@@ -316,7 +325,13 @@ if question:
         else:
             try:
                 history = st.session_state.messages[:-1]
-                sources = rag.retrieve(question, top_k=top_k, memory=history)
+                sources = rag.retrieve(
+                    question,
+                    top_k=top_k,
+                    memory=history,
+                    source_filter=None if selected_source == "All" else selected_source,
+                    section_filter=None if selected_section == "All" else selected_section,
+                )
                 placeholder = st.empty()
                 reply = ""
                 for token in rag.stream_answer(question, sources, memory=history):

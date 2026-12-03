@@ -8,6 +8,7 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 import config  # noqa: E402
+import database  # noqa: E402
 from embeddings import chunk_resume_sections  # noqa: E402
 import rag  # noqa: E402
 
@@ -116,6 +117,52 @@ class TestResumeRAG(unittest.TestCase):
         self.assertIsNotNone(rag.check_small_talk("Hi!"))
         self.assertIsNotNone(rag.check_small_talk("Thank you"))
         self.assertIsNone(rag.check_small_talk("Who is Adarsh Singh?"))
+
+    def test_metadata_organization_and_vector_filter(self) -> None:
+        chunk_items = [
+            {"section": "Education", "text": "[Section: Education]\nB.Tech CSE, CGPA: 7.6"},
+            {"section": "Projects", "text": "[Section: Projects]\nShopVerse MERN App"},
+        ]
+        vectors = [[0.1] * config.EMBEDDING_DIM, [0.2] * config.EMBEDDING_DIM]
+        docs = rag.build_chunk_documents(
+            chunk_items=chunk_items,
+            vectors=vectors,
+            source="Adarsh_Singh.pdf",
+            candidate="Adarsh Singh",
+        )
+        self.assertEqual(docs[0]["section"], "Education")
+        self.assertEqual(docs[0]["doc_type"], "resume")
+        self.assertEqual(docs[0]["metadata"]["candidate"], "Adarsh Singh")
+        self.assertEqual(len(docs[0]["embedding"]), config.EMBEDDING_DIM)
+
+        edu_filter = rag.build_metadata_filter("What is his education?")
+        self.assertEqual(edu_filter, {"section": {"$in": ["Education"]}})
+
+        combined_filter = rag.build_metadata_filter(
+            "What is his CGPA?",
+            source_filter="Adarsh_Singh.pdf",
+        )
+        self.assertEqual(
+            combined_filter,
+            {"$and": [{"source": "Adarsh_Singh.pdf"}, {"section": {"$in": ["Education"]}}]},
+        )
+
+        overview_filter = rag.build_metadata_filter("Who is Adarsh Singh? Give a summary")
+        self.assertEqual(overview_filter, {})
+
+        index_def = database.get_vector_index_definition()
+        filter_paths = {f["path"] for f in index_def["fields"] if f["type"] == "filter"}
+        self.assertEqual(filter_paths, {"source", "section", "candidate", "doc_type"})
+
+        captured_pipelines = []
+
+        class _StubCollection:
+            def aggregate(self, pipeline):
+                captured_pipelines.append(pipeline)
+                return []
+
+        database.vector_search(_StubCollection(), [0.0] * config.EMBEDDING_DIM, top_k=3, metadata_filter=edu_filter)
+        self.assertEqual(captured_pipelines[0][0]["$vectorSearch"]["filter"], edu_filter)
 
 
 if __name__ == "__main__":

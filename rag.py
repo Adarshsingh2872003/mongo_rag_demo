@@ -1,5 +1,6 @@
-"""RAG pipeline: PDF/text extraction -> section-aware chunking -> hybrid retrieval -> Groq generation."""
+"""RAG pipeline: PDF/text extraction -> section-aware chunking + metadata -> metadata-filtered vector search -> Groq."""
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import os
 import re
 
@@ -172,8 +173,61 @@ def extract_document_text(path: str) -> str:
 
 
 # ---------------------------------------------------------------- ingestion
+def _infer_candidate_name(text: str, source: str) -> str:
+    """Infer candidate name from document header when uploading non-default resumes."""
+    if source == os.path.basename(config.DEFAULT_DATA_FILE):
+        return config.CANDIDATE_NAME
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if len(line) <= 45 and not re.search(r"[@\d:/\\|]", line):
+            words = line.split()
+            if 1 <= len(words) <= 4 and all(w.replace(".", "").isalpha() for w in words):
+                return line
+        break
+    return config.CANDIDATE_NAME
+
+
+def build_chunk_documents(
+    chunk_items: list[dict[str, str]],
+    vectors: list[list[float]],
+    source: str,
+    candidate: str,
+) -> list[dict]:
+    """Attach embeddings and structured filterable metadata to each chunk document."""
+    has_resume_sections = any(item["section"] != "General" for item in chunk_items)
+    doc_type = "resume" if has_resume_sections else "document"
+    ingested_at = datetime.now(timezone.utc).isoformat()
+
+    docs: list[dict] = []
+    for i, (item, vec) in enumerate(zip(chunk_items, vectors)):
+        section = item["section"]
+        text = item["text"]
+        metadata = {
+            "source": source,
+            "section": section,
+            "candidate": candidate,
+            "doc_type": doc_type,
+            "chunk_index": i,
+            "char_count": len(text),
+            "ingested_at": ingested_at,
+        }
+        docs.append({
+            "text": text,
+            "embedding": vec,
+            "source": source,
+            "section": section,
+            "candidate": candidate,
+            "doc_type": doc_type,
+            "chunk_index": i,
+            "metadata": metadata,
+        })
+    return docs
+
+
 def ingest_file(path: str = config.DEFAULT_DATA_FILE, replace_all: bool = False) -> int:
-    """Read a resume/document, chunk by section, embed, and store in MongoDB."""
+    """Read a resume/document, chunk by section, embed (384-dim), and store with metadata in MongoDB."""
     text = extract_document_text(path)
     chunk_items = chunk_resume_sections(text)
     if not chunk_items:
@@ -181,16 +235,8 @@ def ingest_file(path: str = config.DEFAULT_DATA_FILE, replace_all: bool = False)
 
     vectors = embed_texts([item["text"] for item in chunk_items])
     source = os.path.basename(path)
-    docs = [
-        {
-            "text": item["text"],
-            "section": item["section"],
-            "embedding": vec,
-            "source": source,
-            "chunk_index": i,
-        }
-        for i, (item, vec) in enumerate(zip(chunk_items, vectors))
-    ]
+    candidate = _infer_candidate_name(text, source)
+    docs = build_chunk_documents(chunk_items, vectors, source=source, candidate=candidate)
 
     collection = database.get_collection()
     if replace_all:
@@ -298,27 +344,126 @@ def rank_chunks_hybrid(
     return [chunk for _, chunk in scored[:effective_k]]
 
 
+def build_metadata_filter(
+    question: str,
+    source_filter: str | None = None,
+    section_filter: str | None = None,
+    candidate_filter: str | None = None,
+    auto_section: bool = True,
+) -> dict:
+    """Build a MongoDB Atlas $vectorSearch metadata filter from explicit filters and query intent."""
+    conditions: list[dict] = []
+    if source_filter:
+        conditions.append({"source": source_filter})
+    if candidate_filter:
+        conditions.append({"candidate": candidate_filter})
+
+    if section_filter:
+        conditions.append({"section": section_filter})
+    elif auto_section:
+        query_tokens = _tokenize(question)
+        if not query_tokens.intersection(_OVERVIEW_TERMS):
+            matched_sections = sorted(
+                section
+                for section, keywords in _SECTION_INTENT_KEYWORDS.items()
+                if query_tokens.intersection(keywords)
+            )
+            if matched_sections:
+                conditions.append({"section": {"$in": matched_sections}})
+
+    if not conditions:
+        return {}
+    if len(conditions) == 1:
+        return conditions[0]
+    return {"$and": conditions}
+
+
+def _matches_explicit_filter(
+    chunk: dict,
+    source_filter: str | None = None,
+    section_filter: str | None = None,
+    candidate_filter: str | None = None,
+) -> bool:
+    if source_filter and chunk.get("source") != source_filter:
+        return False
+    if section_filter and chunk.get("section") != section_filter:
+        return False
+    if candidate_filter and chunk.get("candidate") != candidate_filter:
+        return False
+    return True
+
+
 def retrieve(
     question: str,
     top_k: int = config.TOP_K,
     memory: list[dict] | None = None,
+    source_filter: str | None = None,
+    section_filter: str | None = None,
+    candidate_filter: str | None = None,
 ) -> list[dict]:
-    """Retrieve the most relevant resume chunks using Atlas Vector Search + hybrid ranking."""
+    """Retrieve relevant chunks using MongoDB metadata filtering + $vectorSearch + hybrid ranking."""
     collection = database.get_collection()
     queries = _build_retrieval_queries(question, memory)
+    combined_query = " ".join(queries)
     vectors = embed_texts(queries)
+
+    explicit_filter = build_metadata_filter(
+        combined_query,
+        source_filter=source_filter,
+        section_filter=section_filter,
+        candidate_filter=candidate_filter,
+        auto_section=False,
+    )
+    smart_filter = build_metadata_filter(
+        combined_query,
+        source_filter=source_filter,
+        section_filter=section_filter,
+        candidate_filter=candidate_filter,
+        auto_section=True,
+    )
 
     vector_candidates: list[dict] = []
     candidate_k = max(top_k * 3, 15)
     try:
         for vec in vectors:
-            vector_candidates.extend(database.vector_search(collection, vec, top_k=candidate_k))
+            vector_candidates.extend(
+                database.vector_search(
+                    collection,
+                    vec,
+                    top_k=candidate_k,
+                    metadata_filter=smart_filter or None,
+                )
+            )
+        # Broaden to explicit-only filter if auto-section pre-filtering returned too few chunks.
+        if smart_filter != explicit_filter and len(vector_candidates) < top_k:
+            for vec in vectors:
+                vector_candidates.extend(
+                    database.vector_search(
+                        collection,
+                        vec,
+                        top_k=candidate_k,
+                        metadata_filter=explicit_filter or None,
+                    )
+                )
     except PyMongoError:
-        vector_candidates = []
+        # Graceful fallback if the Atlas index hasn't finished adding filter fields yet.
+        try:
+            vector_candidates = []
+            for vec in vectors:
+                raw = database.vector_search(collection, vec, top_k=candidate_k)
+                vector_candidates.extend(
+                    c for c in raw
+                    if _matches_explicit_filter(c, source_filter, section_filter, candidate_filter)
+                )
+        except PyMongoError:
+            vector_candidates = []
 
-    all_chunks = database.fetch_all_chunks(collection)
+    all_chunks = database.fetch_all_chunks(
+        collection,
+        metadata_filter=explicit_filter or None,
+    )
     return rank_chunks_hybrid(
-        question=" ".join(queries),
+        question=combined_query,
         vector_candidates=vector_candidates,
         all_chunks=all_chunks,
         top_k=top_k,
@@ -347,9 +492,15 @@ def check_small_talk(question: str) -> str | None:
 def _build_context(chunks: list[dict]) -> str:
     parts = []
     for i, chunk in enumerate(chunks, 1):
-        section = chunk.get("section")
-        header = f"[{i}] (source: {chunk['source']}" + (f" | section: {section}" if section else "") + ")"
-        parts.append(f"{header}\n{chunk['text']}")
+        meta = chunk.get("metadata") or {}
+        section = chunk.get("section") or meta.get("section")
+        candidate = chunk.get("candidate") or meta.get("candidate")
+        meta_parts = [f"source: {chunk['source']}"]
+        if candidate:
+            meta_parts.append(f"candidate: {candidate}")
+        if section:
+            meta_parts.append(f"section: {section}")
+        parts.append(f"[{i}] ({' | '.join(meta_parts)})\n{chunk['text']}")
     return "\n\n".join(parts)
 
 
@@ -414,12 +565,26 @@ def stream_answer(question: str, chunks: list[dict], memory: list[dict] | None =
             yield event.choices[0].delta.content
 
 
-def ask(question: str, top_k: int = config.TOP_K, memory: list[dict] | None = None) -> RAGResult:
+def ask(
+    question: str,
+    top_k: int = config.TOP_K,
+    memory: list[dict] | None = None,
+    source_filter: str | None = None,
+    section_filter: str | None = None,
+    candidate_filter: str | None = None,
+) -> RAGResult:
     """Full RAG round trip."""
     small_talk = check_small_talk(question)
     if small_talk is not None:
         return RAGResult(answer=small_talk, sources=[])
 
-    chunks = retrieve(question, top_k=top_k, memory=memory)
+    chunks = retrieve(
+        question,
+        top_k=top_k,
+        memory=memory,
+        source_filter=source_filter,
+        section_filter=section_filter,
+        candidate_filter=candidate_filter,
+    )
     answer = generate_answer(question, chunks, memory=memory)
     return RAGResult(answer=answer, sources=chunks)
